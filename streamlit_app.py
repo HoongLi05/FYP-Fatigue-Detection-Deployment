@@ -125,16 +125,36 @@ def get_recording_metadata(files):
     return metadata, errors, digests
 
 
-def run_recordings(files, config, channels, wrapper, mean, std, sequence_index):
+def choose_sequence_indices(metadata, selection, shared_index=0):
+    """Select one valid sequence index per recording."""
+    if selection == "First sequence":
+        return [0 for item in metadata]
+    if selection == "Middle sequence":
+        return [item["max_index"] // 2 for item in metadata]
+    if selection == "Last sequence":
+        return [item["max_index"] for item in metadata]
+    if selection == "Same index for all":
+        if any(shared_index < 0 or shared_index > item["max_index"] for item in metadata):
+            raise ValueError("The selected index is not available for every recording.")
+        return [int(shared_index) for item in metadata]
+    raise ValueError(f"Unknown sequence selection: {selection}")
+
+
+def run_recordings(files, config, channels, wrapper, mean, std, sequence_indices, metadata):
     """Process recordings sequentially so one bad file does not stop the batch."""
     results = []
     progress = st.progress(0, text="Preparing recordings...")
     with tempfile.TemporaryDirectory(prefix="eeg_fatigue_") as temp:
-        for index, uploaded in enumerate(files):
+        if len(files) != len(sequence_indices) or len(files) != len(metadata):
+            raise ValueError("Each recording must have a sequence index and metadata.")
+        for index, (uploaded, sequence_index, item) in enumerate(zip(files, sequence_indices, metadata)):
+            start_seconds = sequence_index * item["step_seconds"]
             progress.progress(index / len(files), text=f"Processing {index + 1} of {len(files)}: {uploaded.name}")
             result = {
                 "file": uploaded.name,
                 "sequence_index": int(sequence_index),
+                "start_seconds": round(start_seconds, 3),
+                "end_seconds": round(start_seconds + item["sequence_seconds"], 3),
                 "status": "Success",
                 "prediction": "",
                 "rest_probability": None,
@@ -221,26 +241,46 @@ def main():
             slider_key = "sequence_" + hashlib.sha256(
                 (mode + ":" + ":".join(digests)).encode("ascii")
             ).hexdigest()
-            if maximum == 0:
-                st.info("Only sequence index 0 fits in the uploaded recording(s).")
-            else:
-                sequence_index = st.slider(
-                    "Sequence index", min_value=0, max_value=int(maximum),
-                    value=0, step=1, key=slider_key,
-                    help="A sequence contains ten overlapping 2-second windows. The same index is used for every file in batch mode."
+            selection = "Same index for all"
+            if mode == "Batch of recordings":
+                selection = st.radio(
+                    "Choose a sequence for each recording",
+                    ["First sequence", "Middle sequence", "Last sequence", "Same index for all"],
+                    help="First, middle and last are calculated separately for each recording."
                 )
-            if len(files) > 1:
-                st.caption("The maximum is based on the shortest usable recording in this batch.")
-            durations = [item["sequence_seconds"] for item in metadata]
-            starts = [sequence_index * item["step_seconds"] for item in metadata]
-            if len(files) == 1:
-                st.caption(f"Selected signal: {starts[0]:.2f}–{starts[0] + durations[0]:.2f} seconds of {metadata[0]['duration']:.2f} seconds.")
+            if selection == "Same index for all":
+                if maximum == 0:
+                    st.info("Only sequence index 0 fits in all uploaded recording(s).")
+                else:
+                    sequence_index = st.slider(
+                        "Sequence index", min_value=0, max_value=int(maximum),
+                        value=0, step=1, key=slider_key,
+                        help="The same index is used for each uploaded recording."
+                    )
+                if len(files) > 1:
+                    st.caption("The maximum index is the highest valid index shared by every recording.")
+            sequence_indices = choose_sequence_indices(metadata, selection, sequence_index)
+            if mode == "Single recording":
+                start = sequence_indices[0] * metadata[0]["step_seconds"]
+                end = start + metadata[0]["sequence_seconds"]
+                st.caption(f"Selected signal: {start:.2f}–{end:.2f} seconds of {metadata[0]['duration']:.2f} seconds.")
             else:
-                st.caption("One sequence at the selected index will be analysed per recording.")
+                preview = []
+                for file, item, selected in zip(files, metadata, sequence_indices):
+                    start = selected * item["step_seconds"]
+                    preview.append({
+                        "File": file.name,
+                        "Recording duration (s)": round(item["duration"], 2),
+                        "Sequence index": selected,
+                        "Start (s)": round(start, 2),
+                        "End (s)": round(start + item["sequence_seconds"], 2),
+                    })
+                st.dataframe(preview, hide_index=True, use_container_width=True)
+                st.caption("Middle selects the lower middle index when there are two equally central choices.")
             valid_selection = True
-    st.caption("The complete recording is preprocessed before the selected sequence is extracted.")
+    st.caption("The complete recording is preprocessed before one selected sequence is extracted per file.")
     if st.button("Analyse recordings", type="primary", disabled=not valid_selection):
-        results = run_recordings(files, config, channels, wrapper, mean, std, sequence_index)
+        results = run_recordings(files, config, channels, wrapper, mean, std, sequence_indices, metadata)
         st.session_state["inference_results"] = results
         st.session_state["inference_mode"] = mode
 

@@ -10,6 +10,7 @@ import json
 import tempfile
 import time
 
+import altair as alt
 import mne
 import numpy as np
 import pandas as pd
@@ -515,8 +516,30 @@ def recorded_player():
     x.metric("Prediction", row["prediction"])
     y.metric("Rest probability", f"{row['rest_probability']:.1%}")
     z.metric("Fatigue probability", f"{row['fatigue_probability']:.1%}")
-    st.line_chart(pd.DataFrame(rows).set_index("end_seconds")[["rest_probability", "fatigue_probability"]],
-                  y_label="Probability", x_label="End of sequence (seconds)")
+    chart_data = pd.DataFrame(rows[:position + 1]).melt(
+        id_vars=["sequence_index", "end_seconds"],
+        value_vars=["rest_probability", "fatigue_probability"],
+        var_name="Class", value_name="Probability"
+    )
+    chart_data["Class"] = chart_data["Class"].map({
+        "rest_probability": "Rest", "fatigue_probability": "Fatigue"
+    })
+    start_time, end_time = float(rows[0]["end_seconds"]), float(rows[-1]["end_seconds"])
+    if end_time <= start_time:
+        end_time = start_time + 1.0
+    base = alt.Chart(chart_data).encode(
+        x=alt.X("end_seconds:Q", title="End of sequence (seconds)",
+                scale=alt.Scale(domain=[start_time, end_time])),
+        y=alt.Y("Probability:Q", scale=alt.Scale(domain=[0, 1])),
+        color=alt.Color("Class:N", scale=alt.Scale(domain=["Rest", "Fatigue"],
+                        range=["#2563eb", "#ef4444"]))
+    )
+    lines = base.mark_line()
+    current_points = base.transform_filter(alt.datum.sequence_index == row["sequence_index"]).mark_circle(size=90)
+    cursor_data = pd.DataFrame({"end_seconds": [row["end_seconds"]]})
+    cursor = alt.Chart(cursor_data).mark_rule(color="#64748b", strokeDash=[5, 4]).encode(x="end_seconds:Q")
+    st.altair_chart(lines + current_points + cursor, use_container_width=True)
+    st.caption("The chart shows predictions up to the current position. Drag Position to move forward or backward.")
     if state.get("player_playing", False):
         if position >= last:
             state["player_playing"] = False

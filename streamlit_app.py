@@ -414,7 +414,7 @@ def analyse_complete_recordings(files, config, channels, wrapper, mean, std):
     with tempfile.TemporaryDirectory(prefix="eeg_full_analysis_") as temp:
         for file_index, uploaded in enumerate(files):
             rows = []
-            item = {"file": uploaded.name, "status": "Success", "error": "",
+            item = {"recording_id": f"REC-{file_index + 1:03d}", "file": uploaded.name, "status": "Success", "error": "",
                     "rows": rows, "missing": [], "metadata": None}
             try:
                 progress.progress(file_index / len(files), text=f"Preprocessing {file_index + 1}/{len(files)}: {uploaded.name}")
@@ -447,7 +447,7 @@ def analyse_complete_recordings(files, config, channels, wrapper, mean, std):
 
 
 def create_pdf_report(results):
-    """Build a printable report with per-recording summaries and predictions."""
+    """Build a printable report with per-recording summaries."""
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=(210 * mm, 297 * mm),
                             leftMargin=14 * mm, rightMargin=14 * mm,
@@ -458,7 +458,7 @@ def create_pdf_report(results):
              Spacer(1, 6), Paragraph("Each sequence contains overlapping windows; neighbouring sequence predictions overlap heavily. Majority is the most frequent predicted label among analysed sequences, not an independent estimate of fatigue duration.", styles["BodyText"])]
     for item in results:
         rows = item["rows"]
-        story.extend([Spacer(1, 12), Paragraph(html.escape(item["file"]), styles["Heading2"])])
+        story.extend([Spacer(1, 12), Paragraph(html.escape(f"{item.get('recording_id', 'REC')} - {item['file']}"), styles["Heading2"])])
         total = item["metadata"]["max_index"] + 1 if item.get("metadata") else None
         coverage = f"{len(rows)} / {total}" if total else str(len(rows))
         story.append(Paragraph(f"Status: {html.escape(item['status'])} | Sequences analysed: {coverage}", styles["BodyText"]))
@@ -470,14 +470,6 @@ def create_pdf_report(results):
             continue
         summary = summarize_playback(rows)
         story.append(Paragraph(f"Majority prediction: {summary['majority']} | Rest: {summary['rest']} ({summary['rest']/summary['total']:.1%}) | Fatigue: {summary['fatigue']} ({summary['fatigue']/summary['total']:.1%})", styles["BodyText"]))
-        cells = [["Index", "Start (s)", "End (s)", "Prediction", "Rest", "Fatigue"]]
-        cells.extend([[str(r["sequence_index"]), f"{r['start_seconds']:.2f}", f"{r['end_seconds']:.2f}", r["prediction"], f"{r['rest_probability']:.1%}", f"{r['fatigue_probability']:.1%}"] for r in rows])
-        table = Table(cells, repeatRows=1, colWidths=[20*mm, 28*mm, 28*mm, 37*mm, 32*mm, 32*mm])
-        table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor("#dceafa")),
-                                   ("GRID", (0,0), (-1,-1), .3, colors.lightgrey),
-                                   ("FONTSIZE", (0,0), (-1,-1), 8),
-                                   ("VALIGN", (0,0), (-1,-1), "TOP")]))
-        story.extend([Spacer(1, 6), table])
     doc.build(story)
     return buffer.getvalue()
 
@@ -579,7 +571,7 @@ def main():
         rows = item["rows"]
         expected = item["metadata"]["max_index"] + 1 if item.get("metadata") else None
         summary = summarize_playback(rows) if rows else None
-        summary_rows.append({"Recording": item["file"], "Status": item["status"],
+        summary_rows.append({"Recording ID": item["recording_id"], "File name": item["file"], "Status": item["status"],
             "Sequences analysed": f"{len(rows)} / {expected}" if expected else "0",
             "Majority prediction": summary["majority"] if summary else "Unavailable",
             "Rest sequences": summary["rest"] if summary else 0,
@@ -590,8 +582,9 @@ def main():
         if rows:
             playable.append(index)
         if item["missing"]:
-            st.warning(f"{item['file']}: missing channels were zero-padded: {', '.join(item['missing'])}.")
+            st.warning(f"{item['recording_id']} — {item['file']}: missing channels were zero-padded: {', '.join(item['missing'])}.")
     st.dataframe(summary_rows, hide_index=True, use_container_width=True)
+    st.caption("Recording IDs are assigned in upload order for this analysis and distinguish files with the same name.")
     st.caption("Majority is based on predicted sequence counts. Consecutive sequences overlap heavily; this is not an independent estimate of time spent in a state. Partial or failed recordings are labelled above.")
     try:
         pdf = create_pdf_report(results)
@@ -603,7 +596,7 @@ def main():
     st.subheader("2. Simulated playback")
     st.caption("Predictions have already been computed from the uploaded recording(s). Use Position to seek; Start and Stop control playback. This is not live EEG.")
     selected = st.selectbox("Recording to play", playable,
-        format_func=lambda i: f"{i + 1}. {results[i]['file']} ({results[i]['status']})")
+        format_func=lambda i: f"{results[i]['recording_id']} — {results[i]['file']} ({results[i]['status']})")
     if st.session_state.get("player_selected") != selected:
         st.session_state["player_selected"] = selected
         st.session_state["player_playing"] = False

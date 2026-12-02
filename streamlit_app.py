@@ -15,6 +15,10 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import torch
+from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
 
 from inference_pipeline import (
     EEGGraphTransformerV2,
@@ -402,179 +406,211 @@ def single_sequence_report_html(rows):
             f"<table><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table></body></html>").encode("utf-8")
 
 
+
+def analyse_complete_recordings(files, config, channels, wrapper, mean, std):
+    """Compute all sequences before presenting a recording-level summary."""
+    results = []
+    progress = st.progress(0, text="Preparing recordings...")
+    with tempfile.TemporaryDirectory(prefix="eeg_full_analysis_") as temp:
+        for file_index, uploaded in enumerate(files):
+            rows = []
+            item = {"file": uploaded.name, "status": "Success", "error": "",
+                    "rows": rows, "missing": [], "metadata": None}
+            try:
+                progress.progress(file_index / len(files), text=f"Preprocessing {file_index + 1}/{len(files)}: {uploaded.name}")
+                path = Path(temp) / f"recording_{file_index}.cnt"
+                path.write_bytes(uploaded.getbuffer())
+                metadata = inspect_recording(uploaded)
+                item["metadata"] = metadata
+                raw, _, missing = load_cnt_with_training_alignment(str(path))
+                item["missing"] = missing
+                cleaned = preprocess_raw_data(raw)
+                del raw
+                for row in iter_playback_predictions(cleaned, channels, wrapper, mean, std, config["feature_indices"]):
+                    rows.append(row)
+                    if len(rows) % 10 == 0:
+                        fraction = (file_index + len(rows) / (metadata["max_index"] + 1)) / len(files)
+                        progress.progress(min(fraction, 1.0), text=f"Analysing {uploaded.name}: sequence {row['sequence_index']} / {metadata['max_index']}")
+                if len(rows) != metadata["max_index"] + 1:
+                    raise ValueError("Playback sequence count differs from the recording metadata.")
+                del cleaned
+            except Exception as exc:
+                item["status"] = "Partial" if rows else "Failed"
+                item["error"] = str(exc)
+            finally:
+                path = Path(temp) / f"recording_{file_index}.cnt"
+                path.unlink(missing_ok=True)
+                gc.collect()
+            results.append(item)
+    progress.progress(1.0, text="Analysis finished")
+    return results
+
+
+def create_pdf_report(results):
+    """Build a printable report with per-recording summaries and predictions."""
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=(210 * mm, 297 * mm),
+                            leftMargin=14 * mm, rightMargin=14 * mm,
+                            topMargin=14 * mm, bottomMargin=14 * mm)
+    styles = getSampleStyleSheet()
+    story = [Paragraph("EEG Fatigue Detection: Analysis Report", styles["Title"]), Spacer(1, 8),
+             Paragraph("Research demonstration. Predictions are model outputs, not ground-truth labels or diagnoses. The full recording was preprocessed before analysis; this is simulated playback, not live EEG.", styles["BodyText"]),
+             Spacer(1, 6), Paragraph("Each sequence contains overlapping windows; neighbouring sequence predictions overlap heavily. Majority is the most frequent predicted label among analysed sequences, not an independent estimate of fatigue duration.", styles["BodyText"])]
+    for item in results:
+        rows = item["rows"]
+        story.extend([Spacer(1, 12), Paragraph(html.escape(item["file"]), styles["Heading2"])])
+        total = item["metadata"]["max_index"] + 1 if item.get("metadata") else None
+        coverage = f"{len(rows)} / {total}" if total else str(len(rows))
+        story.append(Paragraph(f"Status: {html.escape(item['status'])} | Sequences analysed: {coverage}", styles["BodyText"]))
+        if item.get("error"):
+            story.append(Paragraph("Error: " + html.escape(item["error"]), styles["BodyText"]))
+        missing = ", ".join(item.get("missing", [])) or "None"
+        story.append(Paragraph("Missing zero-padded channels: " + html.escape(missing), styles["BodyText"]))
+        if not rows:
+            continue
+        summary = summarize_playback(rows)
+        story.append(Paragraph(f"Majority prediction: {summary['majority']} | Rest: {summary['rest']} ({summary['rest']/summary['total']:.1%}) | Fatigue: {summary['fatigue']} ({summary['fatigue']/summary['total']:.1%})", styles["BodyText"]))
+        cells = [["Index", "Start (s)", "End (s)", "Prediction", "Rest", "Fatigue"]]
+        cells.extend([[str(r["sequence_index"]), f"{r['start_seconds']:.2f}", f"{r['end_seconds']:.2f}", r["prediction"], f"{r['rest_probability']:.1%}", f"{r['fatigue_probability']:.1%}"] for r in rows])
+        table = Table(cells, repeatRows=1, colWidths=[20*mm, 28*mm, 28*mm, 37*mm, 32*mm, 32*mm])
+        table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor("#dceafa")),
+                                   ("GRID", (0,0), (-1,-1), .3, colors.lightgrey),
+                                   ("FONTSIZE", (0,0), (-1,-1), 8),
+                                   ("VALIGN", (0,0), (-1,-1), "TOP")]))
+        story.extend([Spacer(1, 6), table])
+    doc.build(story)
+    return buffer.getvalue()
+
+
+def player_seek():
+    st.session_state["player_next"] = st.session_state["player_position"]
+
+
+def player_start():
+    st.session_state["player_playing"] = True
+    st.session_state["player_next"] = st.session_state["player_position"]
+
+
+def player_stop():
+    st.session_state["player_playing"] = False
+    st.session_state["player_next"] = st.session_state["player_position"]
+
+
+@st.fragment(run_every=1.0)
+def recorded_player():
+    state = st.session_state
+    selected = state.get("player_selected")
+    if selected is None:
+        return
+    rows = state["complete_analysis_results"][selected]["rows"]
+    if not rows:
+        return
+    last = len(rows) - 1
+    if state.get("player_playing", False):
+        state["player_position"] = min(state.get("player_next", 0), last)
+    if last:
+        st.slider("Position", min_value=0, max_value=last, key="player_position", on_change=player_seek,
+                  help="Drag to seek to another sequence.")
+    else:
+        st.caption("Position: 0 (only one complete sequence)")
+    position = int(state.get("player_position", 0))
+    row = rows[position]
+    st.caption(f"Sequence {row['sequence_index']} / {rows[-1]['sequence_index']} · {row['start_seconds']:.2f}–{row['end_seconds']:.2f} seconds")
+    a, b = st.columns(2)
+    a.button("Start", disabled=state.get("player_playing", False), on_click=player_start, key="player_start_button", type="primary")
+    b.button("Stop", disabled=not state.get("player_playing", False), on_click=player_stop, key="player_stop_button")
+    x, y, z = st.columns(3)
+    x.metric("Prediction", row["prediction"])
+    y.metric("Rest probability", f"{row['rest_probability']:.1%}")
+    z.metric("Fatigue probability", f"{row['fatigue_probability']:.1%}")
+    st.line_chart(pd.DataFrame(rows).set_index("end_seconds")[["rest_probability", "fatigue_probability"]],
+                  y_label="Probability", x_label="End of sequence (seconds)")
+    if state.get("player_playing", False):
+        if position >= last:
+            state["player_playing"] = False
+            state["player_next"] = last
+            st.rerun(scope="fragment")
+        else:
+            state["player_next"] = position + 1
+
+
 def main():
     st.set_page_config(page_title="EEG Fatigue Detection", page_icon="🧠", layout="wide")
     st.title("🧠 EEG Fatigue Detection")
-    st.write("Analyse a single EEG recording or a batch using the exported GATv2-guided Graph-Transformer.")
-    st.caption("Research demonstration only. Results are not a clinical diagnosis or a real-time safety system.")
+    st.write("Upload EEG recordings to view a summary, export a PDF report and replay sequence predictions.")
+    st.caption("Research demonstration. Predictions are not clinical diagnoses or a real-time safety system.")
     try:
         config, channels, wrapper, mean, std = load_model()
     except Exception as exc:
         st.error(f"Unable to load the exported model: {exc}")
         st.stop()
-
     with st.sidebar:
         st.header("Model overview")
         st.success("Exported model loaded")
         st.metric("Input channels", "30 → 12 selected")
         st.metric("Input features", "5")
-        st.write("**Selected channels**")
-        st.caption(", ".join(config["selected_channel_names"]))
-        st.markdown("**Input compatibility**")
-        st.caption("Neuroscan .cnt recordings compatible with the training dataset's montage, channel names, reference and signal units.")
-        st.caption("The model was trained on all 16 source subjects; predictions on those subjects do not measure unseen-subject performance.")
-
-    st.subheader("1. Choose recordings")
+        st.caption("Selected channels: " + ", ".join(config["selected_channel_names"]))
+        st.caption("Input: compatible Neuroscan .cnt recordings with the training montage, channel names, reference and units.")
+        st.caption("The exported model was trained on all 16 source subjects. Predictions for those subjects are not unseen-subject evaluation.")
     mode = st.radio("Input mode", ["Single recording", "Batch of recordings"], horizontal=True)
     if mode == "Single recording":
         uploaded = st.file_uploader("Upload one EEG recording (.cnt)", type=["cnt"], key="single_input")
         files = [uploaded] if uploaded is not None else []
     else:
         files = st.file_uploader("Upload EEG recordings (.cnt)", type=["cnt"], accept_multiple_files=True, key="batch_input")
-    analysis_mode = st.radio("Analysis mode", ["Single-sequence analysis", "Simulated playback"], horizontal=True)
-    if analysis_mode == "Simulated playback":
-        st.info("Simulated playback of uploaded recordings, not live EEG. The full recording is preprocessed before playback. Each prediction covers about 11 seconds; adjacent sequences overlap.")
-        if not files:
-            st.session_state["playback_playing"] = False
-            st.info("Upload recording(s) to prepare playback.")
-            return
-        if len(files) > 1:
-            selected_file_index = st.selectbox("Recording to play", range(len(files)),
-                format_func=lambda i: f"{i + 1}. {files[i].name}")
-            st.caption("Play each recording separately. Predictions are retained in this session when you switch recordings.")
-        else:
-            selected_file_index = 0
-        uploaded = files[selected_file_index]
-        digest = hashlib.sha256(uploaded.getbuffer()).hexdigest()
-        item_key = f"{mode}:{selected_file_index}:{uploaded.name}:{digest}"
-        sessions = st.session_state.setdefault("playback_sessions", {})
-        active_key = st.session_state.get("playback_active_key")
-        if active_key != item_key:
-            previous = sessions.get(active_key)
-            if previous:
-                previous["cursor"] = st.session_state.get("playback_cursor", 0)
-                previous["next"] = st.session_state.get("playback_next", previous["cursor"])
-                previous["cleaned"] = None
-            st.session_state["playback_playing"] = False
-            st.session_state["playback_active_key"] = item_key
-            st.session_state["playback_cursor"] = sessions.get(item_key, {}).get("cursor", 0)
-            st.session_state["playback_next"] = sessions.get(item_key, {}).get("next", 0)
-        saved = sessions.get(item_key)
-        if (not saved or saved.get("cleaned") is None) and st.button("Prepare recording", type="primary"):
-            try:
-                with st.spinner("Loading and preprocessing the selected recording..."):
-                    cleaned, item, missing = prepare_playback(uploaded)
-                if not saved:
-                    saved = {"digest": digest, "file": uploaded.name, "metadata": item,
-                             "missing": missing, "rows": {}, "cursor": 0, "next": 0}
-                    sessions[item_key] = saved
-                saved["cleaned"] = cleaned
-            except Exception as exc:
-                st.error(f"Could not prepare the recording: {exc}")
-        if saved and saved.get("cleaned") is not None:
-            st.session_state["playback_session"] = saved
-            st.caption(f"Recording: {saved['file']}. Playback speed depends on processing and network performance.")
-            if saved["missing"]:
-                st.warning("Missing template channels were zero-padded: " + ", ".join(saved["missing"]))
-            playback_controls(config, channels, wrapper, mean, std)
-        elif saved:
-            st.info("Prepare this recording again to resume. Previous predictions are retained.")
-        current_keys = [f"{mode}:{i}:{file.name}:{hashlib.sha256(file.getbuffer()).hexdigest()}"
-                        for i, file in enumerate(files)]
-        analysed = [sessions[key] for key in current_keys if key in sessions and sessions[key]["rows"]]
-        if mode == "Batch of recordings" and analysed:
-            st.download_button("Download all analysed recordings report (HTML)",
-                playback_report_html(analysed), file_name="eeg_batch_playback_report.html",
-                mime="text/html", key="batch_playback_report")
-            st.caption("The batch report includes recordings analysed in this browser session; coverage may be partial.")
+    st.info("The entire recording is preprocessed and every complete overlapping sequence is analysed before the summary and playback become available. This may take several minutes per recording.")
+    if st.button("Analyse recording(s)", type="primary", disabled=not files):
+        st.session_state["player_playing"] = False
+        st.session_state["complete_analysis_results"] = analyse_complete_recordings(files, config, channels, wrapper, mean, std)
+        st.session_state["analysis_files"] = [(f.name, hashlib.sha256(f.getbuffer()).hexdigest()) for f in files]
+        st.session_state["player_selected"] = None
+    results = st.session_state.get("complete_analysis_results")
+    if not results:
         return
-    sequence_index = 0
-    valid_selection = False
-    if not files:
-        st.info("Upload recording(s) to see the available sequence range.")
-    else:
-        with st.spinner("Reading recording durations..."):
-            metadata, header_errors, digests = get_recording_metadata(files)
-        for error in header_errors:
-            st.error(error)
-        if not header_errors:
-            maximum = min(item["max_index"] for item in metadata)
-            slider_key = "sequence_" + hashlib.sha256(
-                (mode + ":" + ":".join(digests)).encode("ascii")
-            ).hexdigest()
-            selection = "Same index for all"
-            if mode == "Batch of recordings":
-                selection = st.radio(
-                    "Choose a sequence for each recording",
-                    ["First sequence", "Middle sequence", "Last sequence", "Same index for all"],
-                    help="First, middle and last are calculated separately for each recording."
-                )
-            if selection == "Same index for all":
-                if maximum == 0:
-                    st.info("Only sequence index 0 fits in all uploaded recording(s).")
-                else:
-                    sequence_index = st.slider(
-                        "Sequence index", min_value=0, max_value=int(maximum),
-                        value=0, step=1, key=slider_key,
-                        help="The same index is used for each uploaded recording."
-                    )
-                if len(files) > 1:
-                    st.caption("The maximum index is the highest valid index shared by every recording.")
-            sequence_indices = choose_sequence_indices(metadata, selection, sequence_index)
-            if mode == "Single recording":
-                start = sequence_indices[0] * metadata[0]["step_seconds"]
-                end = start + metadata[0]["sequence_seconds"]
-                st.caption(f"Selected signal: {start:.2f}–{end:.2f} seconds of {metadata[0]['duration']:.2f} seconds.")
-            else:
-                preview = []
-                for file, item, selected in zip(files, metadata, sequence_indices):
-                    start = selected * item["step_seconds"]
-                    preview.append({
-                        "File": file.name,
-                        "Recording duration (s)": round(item["duration"], 2),
-                        "Sequence index": selected,
-                        "Start (s)": round(start, 2),
-                        "End (s)": round(start + item["sequence_seconds"], 2),
-                    })
-                st.dataframe(preview, hide_index=True, use_container_width=True)
-                st.caption("Middle selects the lower middle index when there are two equally central choices.")
-            valid_selection = True
-    st.caption("The complete recording is preprocessed before one selected sequence is extracted per file.")
-    if st.button("Analyse recordings", type="primary", disabled=not valid_selection):
-        results = run_recordings(files, config, channels, wrapper, mean, std, sequence_indices, metadata)
-        st.session_state["inference_results"] = results
-        st.session_state["inference_mode"] = mode
-
-    if "inference_results" in st.session_state:
-        rows = st.session_state["inference_results"]
-        st.subheader("2. Results")
-        st.caption("Showing the most recently analysed files. Probabilities are model outputs, not ground-truth labels.")
-        successes = [row for row in rows if row["status"] == "Success"]
-        failures = [row for row in rows if row["status"] == "Failed"]
-        if len(rows) == 1 and successes:
-            row = successes[0]
-            st.markdown(f"### Prediction: {row['prediction']}")
-            left, right = st.columns(2)
-            left.metric("Rest probability", f"{row['rest_probability']:.1%}")
-            right.metric("Fatigue probability", f"{row['fatigue_probability']:.1%}")
-            st.caption(f"{row['file']} · sequence {row['sequence_index']} · {row['sampling_frequency_hz']:g} Hz · {row['duration_seconds']:.1f} seconds")
-        else:
-            a, b, c = st.columns(3)
-            a.metric("Files processed", len(rows))
-            b.metric("Successful", len(successes))
-            c.metric("Failed", len(failures))
-        st.dataframe(rows, hide_index=True, use_container_width=True)
-        for row in successes:
-            if row["missing_channels"]:
-                st.warning(f"{row['file']}: missing channels were zero-padded: {row['missing_channels']}. Missing modelling channels may affect the result.")
-        for row in failures:
-            st.error(f"{row['file']}: {row['error']}")
-        st.download_button("Download analysis report (HTML)", data=single_sequence_report_html(rows),
-                           file_name="eeg_analysis_report.html", mime="text/html")
-        st.download_button("Download results as CSV", data=results_csv(rows), file_name="eeg_fatigue_predictions.csv", mime="text/csv")
-        st.info("Recording differences, missing channels and dataset shift may affect predictions. Model-only inference latency does not include preprocessing.")
+    current_files = [(f.name, hashlib.sha256(f.getbuffer()).hexdigest()) for f in files]
+    if current_files != st.session_state.get("analysis_files"):
+        st.session_state["player_playing"] = False
+        st.warning("The selected recordings have changed. Analyse them to create a new report.")
+        return
+    st.subheader("1. Final summary")
+    summary_rows = []
+    playable = []
+    for index, item in enumerate(results):
+        rows = item["rows"]
+        expected = item["metadata"]["max_index"] + 1 if item.get("metadata") else None
+        summary = summarize_playback(rows) if rows else None
+        summary_rows.append({"Recording": item["file"], "Status": item["status"],
+            "Sequences analysed": f"{len(rows)} / {expected}" if expected else "0",
+            "Majority prediction": summary["majority"] if summary else "Unavailable",
+            "Rest sequences": summary["rest"] if summary else 0,
+            "Rest (%)": round(100 * summary["rest"] / summary["total"], 1) if summary else None,
+            "Fatigue sequences": summary["fatigue"] if summary else 0,
+            "Fatigue (%)": round(100 * summary["fatigue"] / summary["total"], 1) if summary else None,
+            "Error": item["error"]})
+        if rows:
+            playable.append(index)
+        if item["missing"]:
+            st.warning(f"{item['file']}: missing channels were zero-padded: {', '.join(item['missing'])}.")
+    st.dataframe(summary_rows, hide_index=True, use_container_width=True)
+    st.caption("Majority is based on predicted sequence counts. Consecutive sequences overlap heavily; this is not an independent estimate of time spent in a state. Partial or failed recordings are labelled above.")
+    try:
+        pdf = create_pdf_report(results)
+        st.download_button("Download PDF report", pdf, file_name="eeg_fatigue_analysis_report.pdf", mime="application/pdf")
+    except Exception as exc:
+        st.error(f"Could not prepare PDF report: {exc}")
+    if not playable:
+        return
+    st.subheader("2. Simulated playback")
+    st.caption("Predictions have already been computed from the uploaded recording(s). Use Position to seek; Start and Stop control playback. This is not live EEG.")
+    selected = st.selectbox("Recording to play", playable,
+        format_func=lambda i: f"{i + 1}. {results[i]['file']} ({results[i]['status']})")
+    if st.session_state.get("player_selected") != selected:
+        st.session_state["player_selected"] = selected
+        st.session_state["player_playing"] = False
+        st.session_state["player_position"] = 0
+        st.session_state["player_next"] = 0
+    recorded_player()
 
 
 if __name__ == "__main__":
     main()
-

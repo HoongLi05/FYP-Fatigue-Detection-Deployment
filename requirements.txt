@@ -4,3 +4,4 @@ scipy>=1.15,<1.16
 mne>=1.9,<2
 torch>=2.5,<3
 pandas>=2.2,<4
+reportlab>=4,<5

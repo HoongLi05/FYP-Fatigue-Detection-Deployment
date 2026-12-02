@@ -2,10 +2,12 @@
 from pathlib import Path
 import csv
 import gc
+import hashlib
 import io
 import json
 import tempfile
 
+import mne
 import numpy as np
 import streamlit as st
 import torch
@@ -15,6 +17,9 @@ from inference_pipeline import (
     LoadedFixedSelectorDeploymentWrapper,
     MASTER_40_CHANNELS,
     EXCLUDED_CHANNELS,
+    WINDOW_SECONDS,
+    WINDOW_OVERLAP,
+    SEQUENCE_LENGTH,
     load_cnt_with_training_alignment,
     preprocess_raw_data,
     extract_single_sequence_for_deployment,
@@ -67,6 +72,57 @@ def predict_file(path, config, channels, wrapper, mean, std, sequence_index):
         probabilities = torch.softmax(wrapper(inputs), dim=1)[0].cpu().numpy()
     return probabilities, used_format, missing, sampling_frequency, duration
 
+
+
+
+def inspect_recording(uploaded):
+    """Read CNT metadata and calculate the last index using extraction arithmetic."""
+    with tempfile.TemporaryDirectory(prefix="eeg_header_") as temp:
+        path = Path(temp) / "recording.cnt"
+        path.write_bytes(uploaded.getbuffer())
+        errors = []
+        for data_format in ("int32", "int16"):
+            try:
+                raw = mne.io.read_raw_cnt(
+                    str(path), data_format=data_format, recompute_n_samples=True,
+                    preload=False, verbose=False
+                )
+                sfreq, n_samples = float(raw.info["sfreq"]), int(raw.n_times)
+                raw.close()
+                break
+            except Exception as exc:
+                errors.append(str(exc))
+        else:
+            raise ValueError("Unable to read the CNT header with int32 or int16 format.")
+    window = int(round(WINDOW_SECONDS * sfreq))
+    stride = int(round(window * (1.0 - WINDOW_OVERLAP)))
+    if window <= 0 or stride <= 0:
+        raise ValueError("Invalid sampling rate or window configuration.")
+    required = (SEQUENCE_LENGTH - 1) * stride + window
+    if n_samples < required:
+        raise ValueError(f"Recording is too short: at least {required / sfreq:.2f} seconds are required.")
+    return {
+        "duration": n_samples / sfreq,
+        "max_index": (n_samples - required) // stride,
+        "step_seconds": stride / sfreq,
+        "sequence_seconds": required / sfreq,
+    }
+
+
+def get_recording_metadata(files):
+    """Cache header results in the current session, keyed by file content."""
+    cache = st.session_state.setdefault("recording_header_cache", {})
+    metadata, errors, digests = [], [], []
+    for uploaded in files:
+        digest = hashlib.sha256(uploaded.getbuffer()).hexdigest()
+        digests.append(digest)
+        try:
+            if digest not in cache:
+                cache[digest] = inspect_recording(uploaded)
+            metadata.append(cache[digest])
+        except Exception as exc:
+            errors.append(f"{uploaded.name}: {exc}")
+    return metadata, errors, digests
 
 
 def run_recordings(files, config, channels, wrapper, mean, std, sequence_index):
@@ -151,12 +207,39 @@ def main():
         files = [uploaded] if uploaded is not None else []
     else:
         files = st.file_uploader("Upload EEG recordings (.cnt)", type=["cnt"], accept_multiple_files=True, key="batch_input")
-    sequence_index = st.number_input(
-        "Sequence index", min_value=0, value=0, step=1,
-        help="The same index is used for each file. Index 0 begins at the start of the recording. Each sequence contains ten 2-second windows with 50% overlap; adjacent indices begin one second apart."
-    )
-    st.caption("One sequence is predicted per uploaded recording. The complete recording is preprocessed before the sequence is extracted.")
-    if st.button("Analyse recordings", type="primary", disabled=not files):
+    sequence_index = 0
+    valid_selection = False
+    if not files:
+        st.info("Upload recording(s) to see the available sequence range.")
+    else:
+        with st.spinner("Reading recording durations..."):
+            metadata, header_errors, digests = get_recording_metadata(files)
+        for error in header_errors:
+            st.error(error)
+        if not header_errors:
+            maximum = min(item["max_index"] for item in metadata)
+            slider_key = "sequence_" + hashlib.sha256(
+                (mode + ":" + ":".join(digests)).encode("ascii")
+            ).hexdigest()
+            if maximum == 0:
+                st.info("Only sequence index 0 fits in the uploaded recording(s).")
+            else:
+                sequence_index = st.slider(
+                    "Sequence index", min_value=0, max_value=int(maximum),
+                    value=0, step=1, key=slider_key,
+                    help="A sequence contains ten overlapping 2-second windows. The same index is used for every file in batch mode."
+                )
+            if len(files) > 1:
+                st.caption("The maximum is based on the shortest usable recording in this batch.")
+            durations = [item["sequence_seconds"] for item in metadata]
+            starts = [sequence_index * item["step_seconds"] for item in metadata]
+            if len(files) == 1:
+                st.caption(f"Selected signal: {starts[0]:.2f}–{starts[0] + durations[0]:.2f} seconds of {metadata[0]['duration']:.2f} seconds.")
+            else:
+                st.caption("One sequence at the selected index will be analysed per recording.")
+            valid_selection = True
+    st.caption("The complete recording is preprocessed before the selected sequence is extracted.")
+    if st.button("Analyse recordings", type="primary", disabled=not valid_selection):
         results = run_recordings(files, config, channels, wrapper, mean, std, sequence_index)
         st.session_state["inference_results"] = results
         st.session_state["inference_mode"] = mode

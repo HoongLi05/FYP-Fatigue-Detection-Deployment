@@ -240,6 +240,7 @@ def iter_playback_predictions(cleaned, channels, wrapper, mean, std, feature_ind
 def show_playback(uploaded, config, channels, wrapper, mean, std, frame_interval):
     """Preprocess once, then display every sequence of the uploaded recording."""
     rows = []
+    completed = False
     try:
         with tempfile.TemporaryDirectory(prefix="eeg_playback_") as temp:
             path = Path(temp) / "recording.cnt"
@@ -270,10 +271,21 @@ def show_playback(uploaded, config, channels, wrapper, mean, std, frame_interval
                                  y_label="Probability", x_label="End of sequence (seconds)")
                 if row["sequence_index"] < maximum:
                     time.sleep(max(0.0, frame_interval - (time.monotonic() - frame_start)))
+            completed = True
             st.success(f"Playback complete: {len(rows)} sequences analysed.")
     except Exception as exc:
         st.error(f"Playback stopped: {exc}")
-    return rows
+    return rows, completed
+
+
+def summarize_playback(rows):
+    """Summarize sequence-level labels; these are not independent time points."""
+    rest = sum(row["prediction"] == "Rest" for row in rows)
+    fatigue = sum(row["prediction"] == "Fatigue" for row in rows)
+    if rest + fatigue != len(rows) or not rows:
+        raise ValueError("Playback results must contain at least one Rest or Fatigue prediction.")
+    majority = "Rest" if rest > fatigue else "Fatigue" if fatigue > rest else "Tie"
+    return {"majority": majority, "rest": rest, "fatigue": fatigue, "total": len(rows)}
 
 
 def main():
@@ -310,9 +322,31 @@ def main():
         speed = st.selectbox("Playback speed", ["Approximately real time (1 second per step)", "As fast as processing allows"])
         interval = 1.0 if speed.startswith("Approximately") else 0.0
         if st.button("Start playback", type="primary", disabled=not files):
-            st.session_state["playback_results"] = show_playback(files[0], config, channels, wrapper, mean, std, interval)
-        if st.session_state.get("playback_results"):
-            st.download_button("Download playback results as CSV", results_csv(st.session_state["playback_results"]),
+            st.session_state.pop("playback_summary_data", None)
+            rows, completed = show_playback(files[0], config, channels, wrapper, mean, std, interval)
+            st.session_state["playback_summary_data"] = {
+                "rows": rows, "completed": completed, "file": files[0].name
+            }
+        saved = st.session_state.get("playback_summary_data")
+        if saved and saved["rows"]:
+            rows = saved["rows"]
+            st.subheader("Playback summary")
+            st.caption(f"Most recently analysed recording: {saved['file']}")
+            if not saved["completed"]:
+                st.warning("Playback did not finish. This summary covers only the sequences processed so far.")
+            summary = summarize_playback(rows)
+            if summary["majority"] == "Tie":
+                st.markdown("### Majority prediction: Tie")
+            else:
+                st.markdown(f"### Majority prediction: {summary['majority']}")
+            left, middle, right = st.columns(3)
+            left.metric("Rest predictions", f"{summary['rest']} / {summary['total']}",
+                        f"{summary['rest'] / summary['total']:.1%}")
+            middle.metric("Fatigue predictions", f"{summary['fatigue']} / {summary['total']}",
+                          f"{summary['fatigue'] / summary['total']:.1%}")
+            right.metric("Sequences analysed", summary["total"])
+            st.caption("Majority is based on the number of sequence predictions, not an estimate of independent time spent in each state. Adjacent sequences overlap heavily; this is not a diagnosis or ground truth.")
+            st.download_button("Download playback results as CSV", results_csv(rows),
                                file_name="eeg_playback_predictions.csv", mime="text/csv")
         return
     sequence_index = 0

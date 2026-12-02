@@ -1,0 +1,63 @@
+{
+    "model_name": "proposed",
+    "model_display_name": "Proposed Graph-Transformer",
+    "feature_protocol": "Baseline (5 Features)",
+    "feature_indices": [
+        0,
+        4,
+        5,
+        6,
+        7
+    ],
+    "feature_names": [
+        "de_delta",
+        "hjorth_activity",
+        "hjorth_mobility",
+        "hjorth_complexity",
+        "spectral_centroid"
+    ],
+    "coral_enabled": false,
+    "selector_enabled": true,
+    "selector_runtime_mode": "Fixed GATv2-derived channel mask; selector is not recomputed for each input sample.",
+    "full_input_channel_count": 30,
+    "selected_channel_count": 12,
+    "selected_channel_names": [
+        "F7",
+        "F3",
+        "FZ",
+        "F4",
+        "F8",
+        "FC3",
+        "T3",
+        "CP4",
+        "P3",
+        "PZ",
+        "P4",
+        "T6"
+    ],
+    "selected_channel_indices": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        8,
+        12,
+        20,
+        23,
+        24,
+        25,
+        26
+    ],
+    "sequence_length": 10,
+    "num_classes": 2,
+    "class_mapping": {
+        "0": "Rest",
+        "1": "Fatigue"
+    },
+    "training_subject_count": 16,
+    "training_sample_count": 9288,
+    "final_training_epochs": 9,
+    "end_to_end_30_to_12_latency_ms": 3.5483450000174344,
+    "note": "This is a final all-subject deployment model. It must not be used to claim unseen-subject performance; strict LOSO results remain the generalisation evidence."
+}

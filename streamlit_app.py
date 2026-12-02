@@ -1,14 +1,17 @@
 """Streamlit demonstration of the exported EEG fatigue detection model."""
 from pathlib import Path
+from collections import deque
 import csv
 import gc
 import hashlib
 import io
 import json
 import tempfile
+import time
 
 import mne
 import numpy as np
+import pandas as pd
 import streamlit as st
 import torch
 
@@ -23,6 +26,7 @@ from inference_pipeline import (
     load_cnt_with_training_alignment,
     preprocess_raw_data,
     extract_single_sequence_for_deployment,
+    extract_node_features,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -198,6 +202,80 @@ def results_csv(rows):
     return output.getvalue().encode("utf-8-sig")
 
 
+
+def iter_playback_predictions(cleaned, channels, wrapper, mean, std, feature_indices):
+    """Reuse overlapping feature windows while producing every sequence prediction."""
+    sfreq = float(cleaned.info["sfreq"])
+    data = cleaned.get_data(picks=channels)
+    window = int(round(WINDOW_SECONDS * sfreq))
+    stride = int(round(window * (1.0 - WINDOW_OVERLAP)))
+    required = (SEQUENCE_LENGTH - 1) * stride + window
+    if stride <= 0 or data.shape[1] < required:
+        raise ValueError("Recording is too short for a complete sequence.")
+    max_index = (data.shape[1] - required) // stride
+    feature_windows = deque(maxlen=SEQUENCE_LENGTH)
+    for window_index in range(max_index + SEQUENCE_LENGTH):
+        start = window_index * stride
+        feature_windows.append(extract_node_features(data[:, start:start + window], sfreq, channels))
+        if len(feature_windows) < SEQUENCE_LENGTH:
+            continue
+        sequence_index = window_index - SEQUENCE_LENGTH + 1
+        features = torch.as_tensor(np.stack(feature_windows), dtype=torch.float32).unsqueeze(0)
+        inputs = (features[..., feature_indices] - mean) / std
+        if not torch.isfinite(inputs).all():
+            raise ValueError(f"Non-finite features at sequence {sequence_index}.")
+        with torch.inference_mode():
+            probabilities = torch.softmax(wrapper(inputs), dim=1)[0].cpu().numpy()
+        start_sec = sequence_index * stride / sfreq
+        yield {
+            "sequence_index": sequence_index,
+            "start_seconds": start_sec,
+            "end_seconds": start_sec + required / sfreq,
+            "prediction": "Fatigue" if int(np.argmax(probabilities)) == 1 else "Rest",
+            "rest_probability": float(probabilities[0]),
+            "fatigue_probability": float(probabilities[1]),
+        }
+
+
+def show_playback(uploaded, config, channels, wrapper, mean, std, frame_interval):
+    """Preprocess once, then display every sequence of the uploaded recording."""
+    rows = []
+    try:
+        with tempfile.TemporaryDirectory(prefix="eeg_playback_") as temp:
+            path = Path(temp) / "recording.cnt"
+            path.write_bytes(uploaded.getbuffer())
+            with st.spinner("Loading and preprocessing the full recording..."):
+                raw, _, missing = load_cnt_with_training_alignment(str(path))
+                cleaned = preprocess_raw_data(raw)
+                del raw
+            if missing:
+                st.warning("Missing template channels were zero-padded: " + ", ".join(missing))
+            st.subheader("Playback")
+            progress = st.progress(0, text="Preparing first sequence...")
+            current = st.empty()
+            chart = st.empty()
+            maximum = inspect_recording(uploaded)["max_index"]
+            for row in iter_playback_predictions(cleaned, channels, wrapper, mean, std, config["feature_indices"]):
+                frame_start = time.monotonic()
+                rows.append(row)
+                progress.progress((row["sequence_index"] + 1) / (maximum + 1),
+                    text=f"Sequence {row['sequence_index']} / {maximum}")
+                with current.container():
+                    st.write(f"Signal: {row['start_seconds']:.2f}–{row['end_seconds']:.2f} seconds")
+                    left, middle, right = st.columns(3)
+                    left.metric("Prediction", row["prediction"])
+                    middle.metric("Rest probability", f"{row['rest_probability']:.1%}")
+                    right.metric("Fatigue probability", f"{row['fatigue_probability']:.1%}")
+                chart.line_chart(pd.DataFrame(rows).set_index("end_seconds")[["rest_probability", "fatigue_probability"]],
+                                 y_label="Probability", x_label="End of sequence (seconds)")
+                if row["sequence_index"] < maximum:
+                    time.sleep(max(0.0, frame_interval - (time.monotonic() - frame_start)))
+            st.success(f"Playback complete: {len(rows)} sequences analysed.")
+    except Exception as exc:
+        st.error(f"Playback stopped: {exc}")
+    return rows
+
+
 def main():
     st.set_page_config(page_title="EEG Fatigue Detection", page_icon="🧠", layout="wide")
     st.title("🧠 EEG Fatigue Detection")
@@ -221,12 +299,22 @@ def main():
         st.caption("The model was trained on all 16 source subjects; predictions on those subjects do not measure unseen-subject performance.")
 
     st.subheader("1. Choose recordings")
-    mode = st.radio("Input mode", ["Single recording", "Batch of recordings"], horizontal=True)
-    if mode == "Single recording":
+    mode = st.radio("Input mode", ["Single recording", "Batch of recordings", "Sequential playback"], horizontal=True)
+    if mode in ("Single recording", "Sequential playback"):
         uploaded = st.file_uploader("Upload one EEG recording (.cnt)", type=["cnt"], key="single_input")
         files = [uploaded] if uploaded is not None else []
     else:
         files = st.file_uploader("Upload EEG recordings (.cnt)", type=["cnt"], accept_multiple_files=True, key="batch_input")
+    if mode == "Sequential playback":
+        st.info("Simulated playback of an uploaded recording, not live EEG. The full recording is preprocessed before playback. Each prediction covers about 11 seconds, and adjacent sequences overlap.")
+        speed = st.selectbox("Playback speed", ["Approximately real time (1 second per step)", "As fast as processing allows"])
+        interval = 1.0 if speed.startswith("Approximately") else 0.0
+        if st.button("Start playback", type="primary", disabled=not files):
+            st.session_state["playback_results"] = show_playback(files[0], config, channels, wrapper, mean, std, interval)
+        if st.session_state.get("playback_results"):
+            st.download_button("Download playback results as CSV", results_csv(st.session_state["playback_results"]),
+                               file_name="eeg_playback_predictions.csv", mime="text/csv")
+        return
     sequence_index = 0
     valid_selection = False
     if not files:
